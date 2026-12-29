@@ -280,6 +280,75 @@ test("syncMistralVibeSkills repairs a managed link whose source moved (version u
   }
 });
 
+/**
+ * Paperclip materializes every saved edit of a skill as a new sibling directory
+ * (`__versions__/<skillId>/<versionId>`) and keeps the previous versions on disk.
+ */
+async function withEditedSkill(run) {
+  const root = await makeTmpDir("vibe-skills-versions-");
+  const vibeHome = await makeTmpDir("vibe-skills-home-");
+  try {
+    const versions = path.join(root, "__versions__", "skill-id-a");
+    const v1 = await makeSkillSource(versions, "version-1", "# v1\n");
+    const v2 = await makeSkillSource(versions, "version-2", "# v2\n");
+    const configFor = (source) => ({
+      vibeHome,
+      paperclipRuntimeSkills: [entry("company/1/skill-a", "skill-a", source)],
+      paperclipSkillSync: { desiredSkills: ["company/1/skill-a"] },
+    });
+    const target = path.join(vibeHome, "skills", "skill-a");
+    await run({ root, vibeHome, v1, v2, configFor, target });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(vibeHome, { recursive: true, force: true });
+  }
+}
+
+test("syncMistralVibeSkills moves the link to the new version while the old one is still on disk", async () => {
+  await withEditedSkill(async ({ v1, v2, configFor, target }) => {
+    await skills.syncMistralVibeSkills(ctxWith(configFor(v1)), ["company/1/skill-a"]);
+    const snapshot = await skills.syncMistralVibeSkills(ctxWith(configFor(v2)), ["company/1/skill-a"]);
+    assert.equal(await fs.readlink(target), v2);
+    assert.equal(snapshot.entries.find((e) => e.key === "company/1/skill-a").state, "installed");
+  });
+});
+
+test("ensureMistralVibeSkillsLinked moves the link to the new version before a run", async () => {
+  await withEditedSkill(async ({ v1, v2, configFor, target }) => {
+    await skills.ensureMistralVibeSkillsLinked(configFor(v1), COMPANY_ID, AGENT_ID);
+    const logs = [];
+    await skills.ensureMistralVibeSkillsLinked(configFor(v2), COMPANY_ID, AGENT_ID, (_stream, chunk) => {
+      logs.push(chunk);
+    });
+    assert.equal(await fs.readlink(target), v2);
+    assert.match(logs.join(""), /Updated Vibe skill "company\/1\/skill-a"/);
+  });
+});
+
+test("syncMistralVibeSkills unlinks an unassigned skill whose link points to an older version", async () => {
+  await withEditedSkill(async ({ v1, v2, configFor, target }) => {
+    await skills.syncMistralVibeSkills(ctxWith(configFor(v1)), ["company/1/skill-a"]);
+    await skills.syncMistralVibeSkills(ctxWith(configFor(v2)), []);
+    await assert.rejects(fs.lstat(target), { code: "ENOENT" });
+  });
+});
+
+test("skill links the user created to other locations are never moved or removed", async () => {
+  await withEditedSkill(async ({ root, v2, configFor, target }) => {
+    const otherSkill = await makeSkillSource(path.join(root, "__versions__", "skill-id-b"), "version-1", "# b\n");
+    const userSkill = await makeSkillSource(root, "user-skill", "# user\n");
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    for (const source of [otherSkill, userSkill]) {
+      await fs.rm(target, { force: true });
+      await fs.symlink(source, target);
+      await skills.syncMistralVibeSkills(ctxWith(configFor(v2)), ["company/1/skill-a"]);
+      await skills.ensureMistralVibeSkillsLinked(configFor(v2), COMPANY_ID, AGENT_ID);
+      await skills.syncMistralVibeSkills(ctxWith(configFor(v2)), []);
+      assert.equal(await fs.readlink(target), source);
+    }
+  });
+});
+
 test("listMistralVibeSkills reports an unassigned managed link as stale", async () => {
   const sources = await makeTmpDir("vibe-skills-sources-");
   const vibeHome = await makeTmpDir("vibe-skills-home-");

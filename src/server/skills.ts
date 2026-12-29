@@ -30,6 +30,37 @@ export function resolveMistralVibeSkillsHome(
   return path.join(resolveVibeHome(config, companyId, agentId), "skills");
 }
 
+/**
+ * True when both paths are versions of the same Paperclip skill. Paperclip
+ * materializes each saved edit at `__versions__/<skillId>/<versionId>` and keeps
+ * the earlier versions, so a link to a sibling version is still ours.
+ */
+function isSameSkillOtherVersion(linkedPath: string, source: string): boolean {
+  const skillDir = path.dirname(source);
+  return (
+    linkedPath !== source &&
+    path.dirname(linkedPath) === skillDir &&
+    path.basename(path.dirname(skillDir)) === "__versions__"
+  );
+}
+
+/**
+ * Link a skill, moving a link left on another version of it. The shared helper
+ * alone skips any link whose target still exists, which old versions always do.
+ */
+async function linkSkill(
+  source: string,
+  target: string,
+): Promise<"created" | "repaired" | "skipped" | "updated"> {
+  const linkedPath = await fs.readlink(target).catch(() => null);
+  const outdated =
+    linkedPath !== null &&
+    isSameSkillOtherVersion(path.resolve(path.dirname(target), linkedPath), source);
+  if (outdated) await fs.unlink(target);
+  const result = await ensurePaperclipSkillSymlink(source, target);
+  return outdated ? "updated" : result;
+}
+
 interface MistralVibeSkillSyncInput {
   config: Record<string, unknown>;
   companyId: string;
@@ -98,14 +129,16 @@ export async function syncMistralVibeSkills(
 
   for (const available of availableEntries) {
     if (!desiredSet.has(available.key) || isPaperclipSkillSourceMissing(available)) continue;
-    await ensurePaperclipSkillSymlink(available.source, path.join(skillsHome, available.runtimeName));
+    await linkSkill(available.source, path.join(skillsHome, available.runtimeName));
   }
 
   for (const [name, installedEntry] of installed.entries()) {
     const available = availableByRuntimeName.get(name);
     if (!available) continue;
     if (desiredSet.has(available.key)) continue;
-    if (installedEntry.targetPath !== available.source) continue;
+    const linkedPath = installedEntry.targetPath;
+    if (!linkedPath) continue;
+    if (linkedPath !== available.source && !isSameSkillOtherVersion(linkedPath, available.source)) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
   }
 
@@ -144,14 +177,14 @@ export async function ensureMistralVibeSkillsLinked(
   for (const available of availableEntries) {
     if (!desiredSet.has(available.key) || isPaperclipSkillSourceMissing(available)) continue;
     try {
-      const result = await ensurePaperclipSkillSymlink(
+      const result = await linkSkill(
         available.source,
         path.join(skillsHome, available.runtimeName),
       );
-      if (result === "repaired" && onLog) {
+      if ((result === "repaired" || result === "updated") && onLog) {
         await onLog(
           "stdout",
-          `[paperclip] Repaired Vibe skill "${available.key}" in ${skillsHome}\n`,
+          `[paperclip] ${result === "updated" ? "Updated" : "Repaired"} Vibe skill "${available.key}" in ${skillsHome}\n`,
         );
       }
     } catch (err) {
